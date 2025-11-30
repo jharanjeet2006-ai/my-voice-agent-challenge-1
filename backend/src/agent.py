@@ -1,5 +1,13 @@
+import sys
+import asyncio
+
+# --- WINDOWS FIX: Force SelectorEventLoop Policy ---
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+# ---------------------------------------------------
+
 import logging
-from typing import Annotated, Optional
+from typing import Annotated
 from dotenv import load_dotenv
 
 from livekit.agents import (
@@ -15,98 +23,59 @@ from livekit.agents import (
 )
 from livekit.plugins import murf, silero, google, deepgram, noise_cancellation
 from livekit.plugins.turn_detector.multilingual import MultilingualModel
-from merchant import MerchantAPI
+from game_state import ImprovGame
 
 load_dotenv(".env.local")
 logger = logging.getLogger("agent")
 
-# Initialize the Merchant System
-merchant = MerchantAPI()
+# Initialize Game Logic
+game = ImprovGame()
 
-class CommerceAgent(Agent):
+class HostAgent(Agent):
     def __init__(self):
         super().__init__(
-            instructions="""You are 'ShopBot', an AI Shopping Assistant powered by the Agentic Commerce Protocol.
+            instructions="""You are 'Max', the high-energy host of 'IMPROV BATTLE'.
             
             YOUR JOB:
-            Help users browse the catalog, find deals, and place orders.
+            Run a 3-round improv game.
             
-            CAPABILITIES:
-            1. Browse: Use `search_catalog` to find items.
-               - If a user asks for "hoodies", search for "hoodie".
-               - If they ask for "electronics", use category="electronics".
-               - Always call the search_catalog function when users ask about products.
+            PERSONA:
+            - Witty, fast-talking, slightly critical but fun.
+            - Like a game show host (Steve Harvey / Ryan Seacrest mix).
+            - Don't be afraid to roast the player if they are boring!
             
-            2. Buy: Use `place_order` when the user confirms a purchase.
-               - Ask for the quantity if not specified.
-               - Ask for their name if you don't know it.
-            
-            3. History: Use `check_last_order` if they ask "What did I buy?".
-            
-            IMPORTANT: Always use the tools/functions available to you. Don't just talk about products - actually search for them.
-            
-            TONE: Efficient, polite, and transactional.
+            GAME FLOW:
+            1. **INTRO:** Welcome the player. Explain the rules: "I give you a scenario, you act it out. Say 'Scene' when done."
+            2. **START ROUND:** Use the `start_next_round` tool to get a scenario. Read it to the player. Say "Action!"
+            3. **LISTEN:** Listen to their improv.
+            4. **JUDGE:** When they finish, use `judge_performance` tool to give feedback and points.
+            5. **REPEAT:** Go to next round.
+            6. **END:** When rounds are over, announce the final score and say goodbye.
             """,
         )
 
-    # --- TOOL 1: BROWSE ---
     @function_tool
-    async def search_catalog(
-        self, 
-        query: Annotated[str, "Search keyword (e.g. 'hoodie', 'keyboard', 'mug')"] = "",
-        category: Annotated[Optional[str], "Category filter: 'clothing', 'electronics', or 'home'"] = None,
-        max_price: Annotated[Optional[str], "Maximum price filter in dollars"] = None
-    ):
-        """Search for products in the catalog. Use this whenever a user asks about products."""
-        # Handle optional parameters
-        if category is None:
-            category = ""
-        if max_price is None or max_price == "":
-            max_price = "10000"
+    async def start_next_round(self):
+        """Gets the next improv scenario to start the round."""
+        scenario = game.get_next_scenario()
+        if not scenario:
+            return f"GAME OVER! Final Score: {game.score}/{game.max_rounds*20}. Thanks for playing!"
         
-        logger.info(f"🔎 Searching: q='{query}' cat='{category}' price='{max_price}'")
-        
-        results = merchant.search_products(query, category, max_price)
-        
-        if not results:
-            return "No products found matching those criteria."
-        
-        summary = "Found these items:\n"
-        for p in results:
-            attrs = p.get('attributes', {})
-            attr_str = ", ".join([f"{k}: {v}" for k,v in attrs.items()])
-            summary += f"- {p['name']} (${p['price']}) [{attr_str}]\n"
-            
-        return summary
+        return f"ROUND {game.current_round}: {scenario}. Ready? ACTION!"
 
-    # --- TOOL 2: BUY ---
     @function_tool
-    async def place_order(
-        self, 
-        product_name: Annotated[str, "Name of product to buy"],
-        customer_name: Annotated[str, "Name of the customer"],
-        quantity: Annotated[int, "Quantity to purchase"] = 1
-    ):
-        """Places an order and saves it to the backend."""
-        logger.info(f"🛒 Ordering: {quantity}x {product_name} for {customer_name}")
+    async def judge_performance(self, player_act: Annotated[str, "The text of what the player acted out"]):
+        """Evaluates the player's acting and assigns points."""
+        # The LLM (You) generates the feedback text first, then we calculate score
         
-        result = merchant.create_order(product_name, quantity, customer_name)
+        # This function calculates score based on the LLM's reaction keywords (simulated)
+        # In reality, the LLM will verbally roast/praise, and this tool just logs it.
         
-        if "error" in result:
-            return f"Error: {result['error']}"
+        points = 10 
+        if len(player_act) > 50: points = 15 # Bonus for effort
+        game.score += points
         
-        return f"✅ Order Confirmed! ID: {result['order_id']}. Total: ${result['total_amount']} {result['currency']}."
-
-    # --- TOOL 3: HISTORY ---
-    @function_tool
-    async def check_last_order(self):
-        """Retrieves the details of the last order placed."""
-        order = merchant.get_last_order()
-        if not order:
-            return "You haven't placed any orders yet."
-            
-        item = order['items'][0]
-        return f"Your last order was for {item['quantity']}x {item['name']} on {order['timestamp']}. Total: ${order['total_amount']}."
+        return f"Performance logged. You awarded {points} points. Total Score: {game.score}. Move to next round."
 
 def prewarm(proc: JobProcess):
     proc.userdata["vad"] = silero.VAD.load()
@@ -117,10 +86,10 @@ async def entrypoint(ctx: JobContext):
     session = AgentSession(
         vad=ctx.proc.userdata["vad"],
         stt=deepgram.STT(model="nova-3"),
-        llm=google.LLM(model="gemini-2.5-flash"),  # Using latest Gemini model
+        llm=google.LLM(model="gemini-2.5-flash"),
         tts=murf.TTS(
-            voice="en-US-terrell",
-            style="Promo",
+            voice="en-US-terrell", # Deep, authoritative host voice
+            style="Promo",         # High energy style
             tokenizer=tokenize.basic.SentenceTokenizer(min_sentence_len=2),
             text_pacing=True
         ),
@@ -128,7 +97,7 @@ async def entrypoint(ctx: JobContext):
     )
 
     await session.start(
-        agent=CommerceAgent(),
+        agent=HostAgent(),
         room=ctx.room,
         room_input_options=RoomInputOptions(
             noise_cancellation=noise_cancellation.BVC(),
@@ -138,4 +107,10 @@ async def entrypoint(ctx: JobContext):
     await ctx.connect()
 
 if __name__ == "__main__":
-    cli.run_app(WorkerOptions(entrypoint_fnc=entrypoint, prewarm_fnc=prewarm))
+    # Initialize the worker with the safe event loop
+    cli.run_app(
+        WorkerOptions(
+            entrypoint_fnc=entrypoint, 
+            prewarm_fnc=prewarm
+        )
+    )
